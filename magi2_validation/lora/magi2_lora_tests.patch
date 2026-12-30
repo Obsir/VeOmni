@@ -1,0 +1,68 @@
+--- a/tests/models/diffusers/test_magi2.py
++++ b/tests/models/diffusers/test_magi2.py
+@@ -249,3 +249,65 @@
+     x = torch.zeros(1, 16, device=device, dtype=torch.bfloat16, requires_grad=True)
+     module(x)[0, 0].backward()
+     assert x.grad[0, 0] == 6
++
++
++def test_magi2_lora_roundtrip(tmp_path):
++    from veomni.lora import VeOmniLoraConfig, VeOmniLoraModel
++
++    torch.manual_seed(23)
++    targets = [
++        "attention.linear_qkv",
++        "attention.linear_proj",
++        "video_embedder",
++        "audio_embedder",
++        "text_embedder",
++        "final_linear_video",
++        "final_linear_audio",
++    ]
++    base = _build(tiny_magi2_config())
++    sample = _sample()
++    save_file(base.state_dict(), tmp_path / "model.safetensors")
++    config = VeOmniLoraConfig(r=4, lora_alpha=8, target_modules=targets)
++    wrapped = VeOmniLoraModel(_build(tiny_magi2_config(), device="meta"), config)
++    load_model_weights(wrapped, str(tmp_path), init_device="cpu", is_peft_model=True)
++    trainable = {k: p for k, p in wrapped.named_parameters() if p.requires_grad}
++    assert len(wrapped.base_model.wrapped_dense) == 9 and len(trainable) == 18
++    assert all(".lora_A." in k or ".lora_B." in k for k in trainable)
++    reference = base(**sample).predictions[0].detach()
++    torch.testing.assert_close(wrapped(**sample).predictions[0], reference, atol=0, rtol=0)
++
++    optimizer = torch.optim.AdamW(trainable.values(), lr=0.002, weight_decay=0)
++    for step in range(2):
++        before = {k: p.detach().clone() for k, p in trainable.items()}
++        optimizer.zero_grad(set_to_none=True)
++        sum(wrapped(**sample).loss.values()).backward()
++        assert all(p.grad is None for p in wrapped.parameters() if not p.requires_grad)
++        optimizer.step()
++        for name, param in trainable.items():
++            # Zero-initialized B blocks the first gradient of A.
++            assert torch.equal(before[name], param) == (step == 0 and ".lora_A." in name)
++
++    trained = wrapped(**sample).predictions[0].detach()
++    assert not torch.equal(trained, reference)
++    folder = str(tmp_path / "adapter")
++    wrapped.save_pretrained(folder)
++    restored = VeOmniLoraModel.from_pretrained(_build(tiny_magi2_config(), device="meta"), folder)
++    load_model_weights(restored, str(tmp_path), init_device="cpu", is_peft_model=True, adapter_path=folder)
++    torch.testing.assert_close(restored(**sample).predictions[0], trained, atol=0, rtol=0)
++
++
++def test_magi2_lora_packed_projection():
++    from veomni.lora import LoraLinear
++    from veomni.models.diffusers.magi2.layers import GroupedLinear
++
++    torch.manual_seed(7)
++    wrapped = LoraLinear(GroupedLinear(16, 32, num_modality=3), "default", r=4, lora_alpha=8)
++    with torch.no_grad():
++        wrapped.lora_B.default.weight.normal_()
++        weight = wrapped.weight + 2 * (wrapped.lora_B.default.weight @ wrapped.lora_A.default.weight)
++    x = torch.randn(6, 16)
++    for sizes in ((2, 3, 1), (2, 0, 4)):
++        expected = torch.cat([F.linear(part, w) for part, w in zip(x.split(sizes), weight.chunk(3), strict=True)])
++        torch.testing.assert_close(wrapped(x, sizes), expected, atol=EAGER_ATOL, rtol=EAGER_RTOL)
++    with pytest.raises(ValueError, match="zip"):
++        wrapped(x, (2, 4))

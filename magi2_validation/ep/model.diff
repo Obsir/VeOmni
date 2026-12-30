@@ -1,0 +1,175 @@
+diff --git a/veomni/models/diffusers/magi2/configuration_magi2.py b/veomni/models/diffusers/magi2/configuration_magi2.py
+--- a/veomni/models/diffusers/magi2/configuration_magi2.py
++++ b/veomni/models/diffusers/magi2/configuration_magi2.py
+@@ -88,11 +88,19 @@
+ 
+     def validate_build_prerequisites(self) -> None:
+         """Reject unsupported kernel selections before allocating the expert banks."""
++        from veomni.distributed.moe import expert_parallel_size
+         from veomni.distributed.parallel_state import get_parallel_state
+ 
+         state = get_parallel_state()
+-        if state.sp_enabled or state.ep_enabled:
+-            raise NotImplementedError("MAGI-2 requires a complete sequence and local experts on each rank.")
++        if state.sp_enabled:
++            raise NotImplementedError("MAGI-2 requires a complete sequence on each rank.")
++        ep_size = expert_parallel_size()
++        if ep_size > 1:
++            if ep_size != 2 or state.dp_mode != "fsdp2":
++                raise NotImplementedError("MAGI-2 supports EP2 with the FSDP2 parallelizer.")
++            moe = self.moe_config
++            if not moe.moe_layers or (moe.num_heads * moe.num_experts) % ep_size:
++                raise ValueError("MAGI-2 EP2 requires MoE layers with an even number of head-major experts.")
+         sink_attention(self.ops_config.attn_implementation)
+         for op in ("linear", "gated_mlp", "moe", "mhc", "rotary_pos_emb"):
+             name = f"{op}_implementation"
+diff --git a/veomni/models/diffusers/magi2/modeling_magi2.py b/veomni/models/diffusers/magi2/modeling_magi2.py
+--- a/veomni/models/diffusers/magi2/modeling_magi2.py
++++ b/veomni/models/diffusers/magi2/modeling_magi2.py
+@@ -12,6 +12,7 @@
+ from transformers.modeling_layers import GradientCheckpointingLayer
+ from transformers.modeling_outputs import ModelOutput
+ 
++from veomni.distributed.moe import expert_parallel_size
+ from veomni.models.modeling_base import VeOmniPreTrainedModel
+ 
+ from .attention import FourierRope, Magi2Attention
+@@ -119,7 +120,7 @@
+ 
+ 
+ class Magi2Transformer(VeOmniPreTrainedModel):
+-    """Native MAGI-2 DiT. Parameter paths match the released base safetensors index."""
++    """Native MAGI-2 DiT. EP2 relocates the router when loading the base safetensors index."""
+ 
+     config_class = Magi2Config
+     main_input_name = "x"
+@@ -133,6 +134,17 @@
+             config._attn_implementation = attn_implementation
+         config.validate_build_prerequisites()
+         super().__init__(config)
++        self.ep_size = expert_parallel_size()
++        if self.ep_size > 1:
++            from transformers.core_model_loading import WeightRenaming
++
++            # Only the bank belongs to the EP-FSDP group. Keep routing scores in FP32 across its boundary.
++            self._fsdp_cast_forward_inputs = False
++            # VeOmni loads by regex and reverses Transformers weight conversions before HF index filtering.
++            source, target = r"\.mlp\.moe_mlp\.router\.", ".mlp.router."
++            self._checkpoint_conversion_mapping = {source: target}
++            self._weight_conversions = [WeightRenaming(source, target)]
++            self._export_hf_checkpoint_with_weight_conversions = True
+         self.pre_adapter = Magi2PreAdapter(config)
+         self.block = nn.Module()
+         self.block.layers = nn.ModuleList(Magi2Block(config, i) for i in range(config.num_layers))
+@@ -146,6 +158,19 @@
+     def _check_and_adjust_attn_implementation(self, attn_implementation, **kwargs):
+         sink_attention(attn_implementation)
+         return attn_implementation
++
++    def get_parallel_plan(self):
++        if self.ep_size == 1:
++            return None
++        from torch.distributed.tensor import Shard
++
++        from veomni.distributed.parallel_plan import ParallelPlan
++
++        banks = {f"block.layers.*.mlp.moe_mlp.{name}": Shard(0) for name in ("W_gate_up", "W_down")}
++        return ParallelPlan(extra_parallel_plan={"ep": banks})
++
++    def get_ignore_modules_in_mixed_precision(self):
++        return (Magi2Router,) if self.ep_size > 1 else ()
+ 
+     def freeze_routed_experts(self):
+         """Freeze only the two large expert banks. Keep the router and its input path differentiable."""
+diff --git a/veomni/models/diffusers/magi2/moe.py b/veomni/models/diffusers/magi2/moe.py
+--- a/veomni/models/diffusers/magi2/moe.py
++++ b/veomni/models/diffusers/magi2/moe.py
+@@ -19,6 +19,8 @@
+ import torch
+ import torch.nn.functional as F
+ from torch import nn
++
++from veomni.distributed.moe import dispatch_to_ep_class, expert_parallel_size
+ 
+ from .configuration_magi2 import Magi2Config, Magi2MoEConfig
+ from .layers import ForwardContext, GroupedLinear, RMSNorm
+@@ -88,6 +90,12 @@
+         return local_ids + offsets, weights
+ 
+ 
++def _run_experts(packed, ends, gate_up, down):
++    ends = ends.int()
++    features = _grouped_linear(packed, gate_up, ends)
++    return _grouped_linear(_swiglu(features), down, ends)
++
++
+ class Magi2Experts(nn.Module):
+     """Dispatch token-head pairs to the selected experts without replicating expert matrices per token."""
+ 
+@@ -99,6 +107,7 @@
+         dim = width // config.num_heads
+         count = config.num_heads * config.num_experts
+         intermediate = config.expert_intermediate_size
++        self.num_experts = count
+         self.router = Magi2Router(dim, config)
+         # VeOmni's empty-weight loader registers parameters on meta after construction.
+         # Follow the already registered router to avoid a transient 16 GiB host allocation.
+@@ -111,10 +120,26 @@
+         for weight in (self.W_gate_up, self.W_down):
+             nn.init.normal_(weight, std=weight.size(-1) ** -0.5)
+ 
+-    def forward(self, x: torch.Tensor) -> torch.Tensor:
++    def forward(self, x: torch.Tensor, routing: tuple[torch.Tensor, torch.Tensor] | None = None) -> torch.Tensor:
+         heads = x.unflatten(-1, (self.num_heads, -1))
++        rows = heads.flatten(0, 1).to(self.W_gate_up.dtype)
++        if self.router is None:
++            local = self.num_experts // expert_parallel_size()
++            if routing is None or self.W_gate_up.size(0) != local or self.W_down.size(0) != local:
++                raise RuntimeError("MAGI-2 EP requires external routing and sharded expert banks.")
++            ids, weights = routing
++            combined = dispatch_to_ep_class(
++                _run_experts,
++                self.num_experts,
++                weights.flatten(0, 1),
++                ids.flatten(0, 1),
++                rows,
++                self.W_gate_up,
++                self.W_down,
++            )
++            return combined.reshape_as(x).to(x.dtype)
++
+         ids, weights = self.router(heads)
+-        rows = heads.flatten(0, 1).to(self.W_gate_up.dtype)
+         # Sort once for both projections. Repeated offsets represent empty experts.
+         sorted_ids, order = ids.flatten().sort(stable=True)
+         expert_ids = torch.arange(self.W_gate_up.size(0), device=x.device)
+@@ -125,8 +150,7 @@
+         # rounding each addition into a shared BF16 gradient row.
+         slots = rows.unsqueeze(1).expand(-1, top_k, -1)
+         packed = slots[source, order % top_k]
+-        features = _grouped_linear(packed, self.W_gate_up, ends)
+-        values = _grouped_linear(_swiglu(features), self.W_down, ends)
++        values = _run_experts(packed, ends, self.W_gate_up, self.W_down)
+         weighted = values.float() * weights.reshape(-1, 1).index_select(0, order)
+         combined = torch.zeros_like(rows, dtype=torch.float32).index_add_(0, source, weighted)
+         return combined.reshape_as(x).to(x.dtype)
+@@ -147,6 +171,11 @@
+         self.modality_down_proj = GroupedLinear(specific, hidden, 3)
+         self.split_linear = GroupedLinear(hidden, width)
+         self.moe_mlp = Magi2Experts(width, moe)
++        self.router = None
++        if expert_parallel_size() > 1:
++            # ParallelPlan wraps the entire owner of the banks. The router needs the ordinary FSDP mesh.
++            self.router = self.moe_mlp.router
++            self.moe_mlp.router = None
+         self.merge_linear = GroupedLinear(width, hidden)
+ 
+     def forward(self, x: torch.Tensor, ctx: ForwardContext) -> torch.Tensor:
+@@ -155,5 +184,6 @@
+         features = self.modality_gate_up_proj(normalized, ctx.sizes)
+         specific = self.modality_down_proj(_swiglu(features), ctx.sizes)
+         split = self.split_linear(normalized)
+-        routed = self.merge_linear(self.moe_mlp(split))
++        routing = self.router(split.unflatten(-1, (self.moe_mlp.num_heads, -1))) if self.router is not None else None
++        routed = self.merge_linear(self.moe_mlp(split, routing))
+         return routed + (shared + specific)

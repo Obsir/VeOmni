@@ -1,0 +1,61 @@
+--- a/veomni/lora/layers.py
++++ b/veomni/lora/layers.py
+@@ -139,6 +139,11 @@
+             init_lora_weights=init_lora_weights,
+         )
+ 
++    @property
++    def weight(self) -> torch.Tensor:
++        # Expose base weight metadata without registering a second parameter.
++        return self.base_layer.weight
++
+     def forward(self, x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+         result = self.base_layer(x, *args, **kwargs)
+         if self.merged:
+@@ -151,7 +156,11 @@
+         dropout = self.lora_dropout[adapter]
+         scaling = self.scaling[adapter]
+         x = x.to(lora_A.weight.dtype)
+-        delta = lora_B(lora_A(dropout(x))) * scaling
++        hidden = lora_A(dropout(x))
++        # Packed output rows can require the same routing as the base projection.
++        project = getattr(self.base_layer, "forward_with_weight", None)
++        delta = lora_B(hidden) if project is None else project(hidden, lora_B.weight, *args, **kwargs)
++        delta = delta * scaling
+         return result + delta.to(result.dtype)
+ 
+     @torch.no_grad()
+--- a/veomni/models/diffusers/magi2/layers.py
++++ b/veomni/models/diffusers/magi2/layers.py
+@@ -44,23 +44,24 @@
+         return cls(perm, perm.argsort(), sizes, valid)
+ 
+ 
+-class GroupedLinear(nn.Module):
++class GroupedLinear(nn.Linear):
+     """The checkpoint stacks modality weights along the output dimension."""
+ 
+     def __init__(self, in_features: int, out_features: int, num_modality: int = 1, dtype=None):
+-        super().__init__()
++        super().__init__(in_features, num_modality * out_features, bias=False, dtype=dtype)
+         self.num_modality = num_modality
+-        self.weight = nn.Parameter(torch.empty(num_modality * out_features, in_features, dtype=dtype))
+-        self.reset_parameters()
+ 
+     def reset_parameters(self):
+         nn.init.normal_(self.weight, std=self.weight.shape[1] ** -0.5)
+ 
+     def forward(self, x, sizes=None):
+-        x = x.to(self.weight.dtype)
++        return self.forward_with_weight(x, self.weight, sizes)
++
++    def forward_with_weight(self, x, weight, sizes=None):
++        x = x.to(weight.dtype)
+         if self.num_modality == 1:
+-            return F.linear(x, self.weight)
+-        weights = self.weight.chunk(self.num_modality)
++            return F.linear(x, weight)
++        weights = weight.chunk(self.num_modality)
+         return torch.cat([F.linear(part, w) for part, w in zip(x.split(sizes), weights, strict=True)])
+ 
+ 
